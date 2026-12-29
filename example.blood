@@ -1,0 +1,39 @@
+namespace docx
+
+/// The document the README builds: a title, a heading, a table, two lists and
+/// a line that mixes bold with plain text.
+pub fn report() -> Document {
+    let d = Document.new()
+    d.meta("Monthly report", "Saif Fikry")
+
+    d.title("Monthly report")
+    d.paragraph("Revenue by region, March.")
+
+    d.heading(1, "Numbers")
+    let headers = Vec.new<str>()
+    headers.push("Region")
+    headers.push("Revenue")
+    let rows = Vec.new<Vec<str>>()
+    let egypt = Vec.new<str>()
+    egypt.push("Egypt")
+    egypt.push("1200")
+    rows.push(egypt)
+    let germany = Vec.new<str>()
+    germany.push("Germany")
+    germany.push("980")
+    rows.push(germany)
+    d.table(headers, rows)
+
+    d.heading(2, "Notes")
+    d.bullet("Prices are in euros")
+    d.numbered("Send to the accountant")
+    d.numbered("File a copy")
+
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain("Prepared "))
+    runs.push(Run.bold("automatically"))
+    runs.push(Run.plain(" from the sales export."))
+    d.rich(runs)
+
+    d
+}

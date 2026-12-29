@@ -1,0 +1,324 @@
+namespace docx
+
+/// Something that went wrong while writing the file.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Zip,
+}
+
+/// One stretch of text with one style.
+///
+/// The flags have defaults, so `Run { text: "hello" }` is a plain run and
+/// `Run { text: "hello", bold: true }` is a bold one.
+pub struct Run {
+    pub text: str,
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+}
+
+pub fn Run.plain(text: str) -> Run {
+    Run { text: text.clone() }
+}
+
+pub fn Run.bold(text: str) -> Run {
+    Run { text: text.clone(), bold: true }
+}
+
+pub fn Run.italic(text: str) -> Run {
+    Run { text: text.clone(), italic: true }
+}
+
+/// One piece of a document.
+pub enum Block {
+    Title { text: str },
+    Heading { level: u64, text: str },
+    Paragraph { runs: Vec<Run> },
+    Bullet { runs: Vec<Run> },
+    Numbered { runs: Vec<Run> },
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> },
+    Break,
+}
+
+/// A Word document, built one block at a time.
+pub struct Document {
+    priv blocks: Vec<Block>,
+    priv title: str,
+    priv author: str,
+}
+
+pub fn Document.new() -> Document {
+    Document { blocks: Vec.new<Block>(), title: "", author: "" }
+}
+
+pub fn Document.meta(mut d: Document, title: str, author: str) {
+    d.title = title.clone()
+    d.author = author.clone()
+}
+
+pub fn Document.title(mut d: Document, text: str) {
+    d.blocks.push(Block.Title { text: text.clone() })
+}
+
+/// A heading. Level 1 is the biggest, and levels above 3 use the level 3 style.
+pub fn Document.heading(mut d: Document, level: u64, text: str) {
+    d.blocks.push(Block.Heading { level, text: text.clone() })
+}
+
+pub fn Document.paragraph(mut d: Document, text: str) {
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain(text))
+    d.blocks.push(Block.Paragraph { runs })
+}
+
+/// A paragraph built from styled runs, so one line can mix bold and plain.
+pub fn Document.rich(mut d: Document, move runs: Vec<Run>) {
+    d.blocks.push(Block.Paragraph { runs })
+}
+
+pub fn Document.bullet(mut d: Document, text: str) {
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain(text))
+    d.blocks.push(Block.Bullet { runs })
+}
+
+pub fn Document.numbered(mut d: Document, text: str) {
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain(text))
+    d.blocks.push(Block.Numbered { runs })
+}
+
+/// A table with a header row and a border around every cell.
+pub fn Document.table(mut d: Document, move headers: Vec<str>, move rows: Vec<Vec<str>>) {
+    d.blocks.push(Block.Table { headers, rows })
+}
+
+/// Start a new page from here.
+pub fn Document.page_break(mut d: Document) {
+    d.blocks.push(Block.Break)
+}
+
+pub fn Document.len(d: Document) -> u64 {
+    d.blocks.len()
+}
+
+/// Escape the five characters XML cares about. Scanning for ASCII bytes is
+/// safe on any UTF-8 text, so Arabic and emoji pass through untouched.
+pub fn esc(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let repl = if b == 38 {
+            "&amp;"
+        } else if b == 60 {
+            "&lt;"
+        } else if b == 62 {
+            "&gt;"
+        } else if b == 34 {
+            "&quot;"
+        } else if b == 39 {
+            "&apos;"
+        } else {
+            ""
+        }
+        if !repl.is_empty() {
+            out.push(s[start..i])
+            out.push(repl)
+            i += 1
+            start = i
+            continue()
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+fn run_xml(r: Run) -> str {
+    let props = ""
+    if r.bold {
+        props.push("<w:b/>")
+    }
+    if r.italic {
+        props.push("<w:i/>")
+    }
+    if r.underline {
+        props.push("<w:u w:val=\"single\"/>")
+    }
+    if props.is_empty() {
+        "<w:r><w:t xml:space=\"preserve\">${esc(r.text)}</w:t></w:r>"
+    } else {
+        "<w:r><w:rPr>${props}</w:rPr><w:t xml:space=\"preserve\">${esc(r.text)}</w:t></w:r>"
+    }
+}
+
+fn runs_xml(runs: Vec<Run>) -> str {
+    let out = ""
+    for r in runs {
+        out.push(run_xml(r))
+    }
+    out
+}
+
+fn para_xml(runs: Vec<Run>, style: str, num_id: u64) -> str {
+    let ppr = ""
+    if !style.is_empty() {
+        ppr.push("<w:pStyle w:val=\"${style}\"/>")
+    }
+    if num_id > 0 {
+        ppr.push("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"${std.text.show(num_id)}\"/></w:numPr>")
+    }
+    if ppr.is_empty() {
+        "<w:p>${runs_xml(runs)}</w:p>"
+    } else {
+        "<w:p><w:pPr>${ppr}</w:pPr>${runs_xml(runs)}</w:p>"
+    }
+}
+
+fn cell_xml(text: str, width: u64) -> str {
+    "<w:tc><w:tcPr><w:tcW w:w=\"${std.text.show(width)}\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t xml:space=\"preserve\">${esc(text)}</w:t></w:r></w:p></w:tc>"
+}
+
+const TOTAL_WIDTH: u64 = 9360
+
+fn table_xml(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let cols = headers.len()
+    if cols == 0 {
+        return ""
+    }
+    let width = TOTAL_WIDTH / cols
+    let out = "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>"
+    out.push("<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+    out.push("</w:tblBorders></w:tblPr><w:tblGrid>")
+    for i in 0..cols {
+        out.push("<w:gridCol w:w=\"${std.text.show(width)}\"/>")
+    }
+    out.push("</w:tblGrid>")
+    out.push("<w:tr>")
+    for h in headers {
+        out.push(cell_xml(h, width))
+    }
+    out.push("</w:tr>")
+    for row in rows {
+        out.push("<w:tr>")
+        for i in 0..cols {
+            let text = if i < row.len() { row[i].clone() } else { "" }
+            out.push(cell_xml(text, width))
+        }
+        out.push("</w:tr>")
+    }
+    out.push("</w:tbl>")
+    out
+}
+
+fn block_xml(b: Block) -> str {
+    match b {
+        Block.Title { text } => para_xml(single(text), "Title", 0),
+        Block.Heading { level, text } => {
+            let style = if level <= 1 {
+                "Heading1"
+            } else if level == 2 {
+                "Heading2"
+            } else {
+                "Heading3"
+            }
+            para_xml(single(text), style, 0)
+        },
+        Block.Paragraph { runs } => para_xml(runs, "", 0),
+        Block.Bullet { runs } => para_xml(runs, "", 1),
+        Block.Numbered { runs } => para_xml(runs, "", 2),
+        Block.Table { headers, rows } => table_xml(headers, rows),
+        Block.Break => "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>",
+    }
+}
+
+fn single(text: str) -> Vec<Run> {
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain(text))
+    runs
+}
+
+fn body_xml(d: Document) -> str {
+    let out = ""
+    for b in d.blocks {
+        out.push(block_xml(b))
+    }
+    out
+}
+
+/// The main part, with the page set to A4 and one inch margins.
+pub fn document_xml(d: Document) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>${body_xml(d)}<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
+}
+
+pub fn content_types_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>"
+}
+
+pub fn root_rels_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>"
+}
+
+pub fn document_rels_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/></Relationships>"
+}
+
+/// Title, normal text, three heading levels, and a monospace-friendly default.
+pub fn styles_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Calibri\"/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"259\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>"
+    out.push("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:spacing w:after=\"240\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"56\"/><w:szCs w:val=\"56\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"120\"/><w:outlineLvl w:val=\"0\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"36\"/><w:szCs w:val=\"36\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"200\" w:after=\"100\"/><w:outlineLvl w:val=\"1\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"30\"/><w:szCs w:val=\"30\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"160\" w:after=\"80\"/><w:outlineLvl w:val=\"2\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"26\"/><w:szCs w:val=\"26\"/></w:rPr></w:style>")
+    out.push("</w:styles>")
+    out
+}
+
+/// One bullet list and one numbered list, both defined here so the paragraphs
+/// above can point at them.
+pub fn numbering_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+    out.push("<w:abstractNum w:abstractNumId=\"0\"><w:multiLevelType w:val=\"singleLevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"\u{2022}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>")
+    out.push("<w:abstractNum w:abstractNumId=\"1\"><w:multiLevelType w:val=\"singleLevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>")
+    out.push("<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>")
+    out.push("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>")
+    out.push("</w:numbering>")
+    out
+}
+
+pub fn core_xml(d: Document) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>${esc(d.title)}</dc:title><dc:creator>${esc(d.author)}</dc:creator></cp:coreProperties>"
+}
+
+fn add(mut a: zip.Archive, path: str, body: str) fails { Error } {
+    let bytes = std.bytes.of_str(body)
+    try { a.put(path, bytes.view_of(), zip.Method.Deflated)? } catch { _ => fail Error.Zip }
+}
+
+/// The bytes of the .docx file. Nothing touches the disk, so this is what a
+/// test asserts on and what a web handler returns.
+pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { Error } {
+    let a = zip.Archive.new()
+    add(mut a, "[Content_Types].xml", content_types_xml())?
+    add(mut a, "_rels/.rels", root_rels_xml())?
+    add(mut a, "word/document.xml", document_xml(d))?
+    add(mut a, "word/_rels/document.xml.rels", document_rels_xml())?
+    add(mut a, "word/styles.xml", styles_xml())?
+    add(mut a, "word/numbering.xml", numbering_xml())?
+    add(mut a, "docProps/core.xml", core_xml(d))?
+    a.to_bytes()
+}
+
+/// Write the .docx to a path.
+pub fn Document.save(d: Document, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = d.to_bytes()?
+    std.sys.Fs.write(path, bytes)?
+}

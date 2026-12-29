@@ -1,0 +1,192 @@
+namespace docx
+
+/// Count non-overlapping occurrences of a needle, for asserting on the XML.
+fn count_of(s: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let found = try { s.find_from(needle, from)? } catch { std.NotFound { .. } => s.len() }
+        if found >= s.len() {
+            break
+        }
+        n += 1
+        from = found + needle.len()
+    }
+    n
+}
+
+test "an empty document is still a valid archive" {
+    let d = Document.new()
+    let bytes = d.to_bytes()?
+    assert bytes.len() > 500
+    assert bytes[0] == 80
+    assert bytes[1] == 75
+}
+
+test "every part word needs is in the file" {
+    let d = Document.new()
+    d.paragraph("hello")
+    let bytes = d.to_bytes()?
+    let a = zip.Archive.from_bytes(bytes.view_of())?
+    assert a.find("[Content_Types].xml") is .Some(_)
+    assert a.find("_rels/.rels") is .Some(_)
+    assert a.find("word/document.xml") is .Some(_)
+    assert a.find("word/_rels/document.xml.rels") is .Some(_)
+    assert a.find("word/styles.xml") is .Some(_)
+    assert a.find("word/numbering.xml") is .Some(_)
+    assert a.find("docProps/core.xml") is .Some(_)
+    assert a.find("word/missing.xml") is .None
+}
+
+test "the text lands in the document part" {
+    let d = Document.new()
+    d.paragraph("hello from blood")
+    let xml = document_xml(d)
+    assert xml.contains("<w:t xml:space=\"preserve\">hello from blood</w:t>")
+}
+
+test "xml special characters are escaped" {
+    assert esc("a & b") == "a &amp; b"
+    assert esc("<tag>") == "&lt;tag&gt;"
+    assert esc("\"quoted\"") == "&quot;quoted&quot;"
+    assert esc("it's") == "it&apos;s"
+    assert esc("plain") == "plain"
+    assert esc("") == ""
+    assert esc("\u{645}\u{631}\u{62d}\u{628}\u{627}") == "\u{645}\u{631}\u{62d}\u{628}\u{627}"
+}
+
+test "arabic survives into the xml untouched" {
+    let d = Document.new()
+    d.paragraph("\u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645}")
+    let xml = document_xml(d)
+    assert xml.contains("\u{645}\u{631}\u{62d}\u{628}\u{627}")
+    assert !xml.contains("&amp;\u{645}")
+}
+
+test "a title and the three heading levels use their styles" {
+    let d = Document.new()
+    d.title("Report")
+    d.heading(1, "One")
+    d.heading(2, "Two")
+    d.heading(3, "Three")
+    d.heading(7, "Seven")
+    let xml = document_xml(d)
+    assert xml.contains("<w:pStyle w:val=\"Title\"/>")
+    assert xml.contains("<w:pStyle w:val=\"Heading1\"/>")
+    assert xml.contains("<w:pStyle w:val=\"Heading2\"/>")
+    assert xml.contains("<w:pStyle w:val=\"Heading3\"/>")
+    // anything deeper than three reuses the third style
+    assert xml.contains("<w:pStyle w:val=\"Heading3\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Seven")
+}
+
+test "bullets and numbers point at their list definitions" {
+    let d = Document.new()
+    d.bullet("a bullet")
+    d.numbered("a number")
+    let xml = document_xml(d)
+    assert xml.contains("<w:numId w:val=\"1\"/>")
+    assert xml.contains("<w:numId w:val=\"2\"/>")
+}
+
+test "a table has a header row and one cell per value" {
+    let headers = Vec.new<str>()
+    headers.push("Region")
+    headers.push("Revenue")
+    let rows = Vec.new<Vec<str>>()
+    let r = Vec.new<str>()
+    r.push("Egypt")
+    r.push("1200")
+    rows.push(r)
+    let d = Document.new()
+    d.table(headers, rows)
+    let xml = document_xml(d)
+    assert xml.contains("<w:tbl>")
+    assert xml.contains("<w:tblGrid>")
+    assert xml.contains("Region")
+    assert xml.contains("1200")
+    // two header cells and two body cells
+    assert count_of(xml, "<w:tc>") == 4
+}
+
+test "a short row is padded instead of breaking the table" {
+    let headers = Vec.new<str>()
+    headers.push("A")
+    headers.push("B")
+    let rows = Vec.new<Vec<str>>()
+    let r = Vec.new<str>()
+    r.push("only one")
+    rows.push(r)
+    let d = Document.new()
+    d.table(headers, rows)
+    let xml = document_xml(d)
+    assert count_of(xml, "<w:tc>") == 4
+}
+
+test "an empty header row produces no table at all" {
+    let headers = Vec.new<str>()
+    let rows = Vec.new<Vec<str>>()
+    let d = Document.new()
+    d.table(headers, rows)
+    let xml = document_xml(d)
+    assert !xml.contains("<w:tbl>")
+}
+
+test "rich runs carry their styles" {
+    let runs = Vec.new<Run>()
+    runs.push(Run.plain("plain "))
+    runs.push(Run.bold("bold"))
+    runs.push(Run.italic("italic"))
+    runs.push(Run { text: "both", bold: true, italic: true })
+    let d = Document.new()
+    d.rich(runs)
+    let xml = document_xml(d)
+    assert xml.contains("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">bold</w:t>")
+    assert xml.contains("<w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">italic</w:t>")
+    assert xml.contains("<w:rPr><w:b/><w:i/></w:rPr>")
+}
+
+test "a page break is a break element" {
+    let d = Document.new()
+    d.page_break()
+    let xml = document_xml(d)
+    assert xml.contains("<w:br w:type=\"page\"/>")
+}
+
+test "the page is a4 with real margins" {
+    let d = Document.new()
+    let xml = document_xml(d)
+    assert xml.contains("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>")
+    assert xml.contains("w:top=\"1440\"")
+}
+
+test "the title and author reach the document properties" {
+    let d = Document.new()
+    d.meta("Quarterly report", "Saif Fikry")
+    let xml = core_xml(d)
+    assert xml.contains("<dc:title>Quarterly report</dc:title>")
+    assert xml.contains("<dc:creator>Saif Fikry</dc:creator>")
+}
+
+test "blocks are counted as they are added" {
+    let d = Document.new()
+    assert d.len() == 0
+    d.paragraph("one")
+    d.heading(1, "two")
+    d.bullet("three")
+    assert d.len() == 3
+}
+
+test "the readme example builds a complete file" {
+    let d = report()
+    assert d.len() == 9
+    let bytes = d.to_bytes()?
+    let a = zip.Archive.from_bytes(bytes.view_of())?
+    assert a.find("word/document.xml") is .Some(_)
+    let xml = document_xml(report())
+    assert xml.contains("Monthly report")
+    assert xml.contains("Egypt")
+    assert xml.contains("1200")
+    assert xml.contains("<w:numId w:val=\"1\"/>")
+    assert xml.contains("<w:numId w:val=\"2\"/>")
+    assert xml.contains("<w:b/>")
+}
