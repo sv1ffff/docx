@@ -1,5 +1,7 @@
 # docx
 
+[![BloodPkg](https://bloodpkg.org/badge/sv1ffff/docx.svg)](https://bloodpkg.org/pkg/sv1ffff/docx/)
+
 Write a real Word document from Blood: headings, paragraphs with bold and
 italic runs, bullet and numbered lists, tables and page breaks.
 
